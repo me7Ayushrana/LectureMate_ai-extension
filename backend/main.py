@@ -118,3 +118,163 @@ class ChatRequest(BaseModel):
 
 class QuizRequest(BaseModel):
     video_id: str
+    notes: List[Dict]                   # array of note objects from the session
+
+
+# ── Helpers ───────────────────────────────────────────────────────────────────
+
+def format_time(seconds: float) -> str:
+    mins = int(seconds // 60)
+    secs = int(seconds % 60)
+    return f"{mins}:{secs:02d}"
+
+
+def _disk_paths(video_id: str):
+    return (
+        CACHE_DIR / f"{video_id}.faiss",
+        CACHE_DIR / f"{video_id}.pkl"
+    )
+
+
+def _save_to_disk(video_id: str, chunks, index):
+    faiss_path, pkl_path = _disk_paths(video_id)
+    faiss.write_index(index, str(faiss_path))
+    with open(pkl_path, "wb") as f:
+        pickle.dump(chunks, f)
+    logger.info(f"Saved index to disk: {video_id}")
+
+
+def _load_from_disk(video_id: str):
+    faiss_path, pkl_path = _disk_paths(video_id)
+    if faiss_path.exists() and pkl_path.exists():
+        logger.info(f"Loading index from disk: {video_id}")
+        index = faiss.read_index(str(faiss_path))
+        with open(pkl_path, "rb") as f:
+            chunks = pickle.load(f)
+        return chunks, index
+    return None, None
+
+
+def get_or_build_index(video_id: str):
+    # 1. In-memory LRU hit
+    if video_id in video_cache:
+        logger.info(f"Memory cache hit: {video_id}")
+        video_cache.move_to_end(video_id)
+        return video_cache[video_id]
+
+    # 2. Disk cache hit
+    chunks, index = _load_from_disk(video_id)
+    if chunks is not None:
+        if len(video_cache) >= MAX_CACHE_SIZE:
+            oldest_key, _ = video_cache.popitem(last=False)
+            logger.info(f"Memory cache full, evicted: {oldest_key}")
+        video_cache[video_id] = {"chunks": chunks, "index": index}
+        return video_cache[video_id]
+
+    # 3. Build from scratch
+    logger.info(f"Building index for video: {video_id}")
+    try:
+        ts_list = YouTubeTranscriptApi().list(video_id)
+
+        try:
+            transcript = ts_list.find_transcript(['en']).fetch()
+        except Exception:
+            try:
+                manual = [t for t in ts_list if not t.is_generated]
+                transcript = manual[0].fetch() if manual else ts_list.find_transcript(['en']).fetch()
+            except Exception:
+                transcript = next(iter(ts_list)).fetch()
+
+        if not transcript:
+            raise ValueError("Transcript not found")
+
+        # Group into 40-second chunks
+        chunks = []
+        current_text = ""
+        chunk_start = 0
+        WINDOW_SECONDS = 40
+
+        def get_v(obj, key):
+            return obj.get(key) if isinstance(obj, dict) else getattr(obj, key, None)
+
+        for i, item in enumerate(transcript):
+            start = get_v(item, 'start')
+            dur = get_v(item, 'duration') or 0
+            text = (get_v(item, 'text') or "").replace('\n', ' ')
+
+            if current_text == "":
+                chunk_start = start
+
+            current_text += f"{text} "
+
+            if (start + dur - chunk_start) > WINDOW_SECONDS or i == len(transcript) - 1:
+                chunks.append({
+                    "text": current_text.strip(),
+                    "start": chunk_start,
+                    "end": start + dur
+                })
+                current_text = ""
+
+        texts = [c['text'] for c in chunks]
+        embs = embedder.encode(texts, convert_to_numpy=True)
+        index = faiss.IndexFlatL2(embs.shape[1])
+        index.add(embs)
+
+        _save_to_disk(video_id, chunks, index)
+
+        if len(video_cache) >= MAX_CACHE_SIZE:
+            oldest_key, _ = video_cache.popitem(last=False)
+            logger.info(f"Memory cache full, evicted: {oldest_key}")
+
+        video_cache[video_id] = {"chunks": chunks, "index": index}
+        logger.info(f"Successfully indexed {len(chunks)} chunks for: {video_id}")
+        return video_cache[video_id]
+
+    except Exception as e:
+        logger.error(f"Error processing {video_id}: {str(e)}")
+        raise HTTPException(status_code=400, detail=f"Failed to process transcript: {str(e)}")
+
+
+def _get_rag_context(video_id: str, query: str, top_k: int = 3, max_chars: int = 1200) -> str:
+    data = get_or_build_index(video_id)
+    index = data['index']
+    chunks = data['chunks']
+
+    query_emb = embedder.encode([query], convert_to_numpy=True)
+    _, indices = index.search(query_emb, top_k)
+
+    # Use dict.fromkeys to deduplicate while preserving insertion order
+    seen = dict.fromkeys(
+        i
+        for idx_list in indices
+        for idx in idx_list
+        if idx != -1 and idx < len(chunks)
+        for i in range(max(0, idx - 1), min(len(chunks), idx + 2))
+    )
+
+    # Sort by chunk start time so the context reads chronologically
+    sorted_indices = sorted(seen.keys(), key=lambda i: chunks[i]['start'])
+    combined = "\n".join(chunks[i]['text'] for i in sorted_indices)
+    return combined[:max_chars]
+
+
+# ── Endpoints ─────────────────────────────────────────────────────────────────
+
+@app.post("/explain", response_model=ExplainResponse)
+async def explain_concept(request: ExplainRequest):
+    logger.info(f"Explain request: {request.video_id} at {request.timestamp}s")
+
+    try:
+        ctx = _get_rag_context(
+            request.video_id,
+            f"{request.context} {request.user_question}",
+            top_k=3,
+            max_chars=1000
+        )
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"Index error: {str(e)}")
+        raise HTTPException(status_code=500, detail="Internal Server Error")
+
+    formatted_timestamp = format_time(request.timestamp)
