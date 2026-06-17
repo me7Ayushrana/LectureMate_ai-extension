@@ -278,3 +278,168 @@ async def explain_concept(request: ExplainRequest):
         raise HTTPException(status_code=500, detail="Internal Server Error")
 
     formatted_timestamp = format_time(request.timestamp)
+
+    prompt = f"""You are an AI tutor. Generate a study note as JSON.
+Timestamp: {formatted_timestamp}
+
+Lecture context:
+{ctx}
+
+Question: "{request.user_question}"
+
+Respond with ONLY valid JSON:
+{{
+  "topic": "Concept name",
+  "timestamp": "{formatted_timestamp}",
+  "keyIdea": "One sentence core takeaway",
+  "explanation": "Clear explanation (60-80 words)",
+  "example": "A relatable real-world example",
+  "difficulty": "Beginner"
+}}
+difficulty must be exactly one of: Beginner, Intermediate, Advanced.
+"""
+
+    messages = [
+        {"role": "system", "content": "Expert tutor. Output only valid JSON."},
+        {"role": "user", "content": prompt}
+    ]
+
+    if request.chat_history:
+        messages = (
+            [messages[0]]
+            + request.chat_history
+            + [messages[1]]
+        )
+
+    try:
+        res = await client.chat.completions.create(
+            model=LLM_MODEL,
+            response_format={"type": "json_object"},
+            messages=messages
+        )
+        logger.info(f"Explain response received for {request.video_id}")
+        return ExplainResponse(explanation=res.choices[0].message.content)
+    except Exception as e:
+        logger.error(f"LLM Error: {str(e)}")
+        raise HTTPException(status_code=500, detail=f"LLM Error: {str(e)}")
+
+
+@app.post("/chat")
+async def chat_with_note(request: ChatRequest):
+    """Multi-turn follow-up chat about a specific note. Streams response via SSE."""
+    logger.info(f"Chat request: {request.video_id} — '{request.user_message[:60]}'")
+
+    try:
+        rag_ctx = _get_rag_context(
+            request.video_id,
+            request.user_message,
+            top_k=2,
+            max_chars=600
+        )
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"RAG error in chat: {str(e)}")
+        raise HTTPException(status_code=500, detail="Internal Server Error")
+
+    note = request.note
+    system_prompt = f"""You are LectureMate, an AI tutor. Answer the student's follow-up concisely (2-3 sentences).
+
+Note — Topic: {note.get('topic', '')} | Key Idea: {note.get('keyIdea', '')}
+Context: {rag_ctx}
+
+Do NOT output JSON."""
+
+    messages = [{"role": "system", "content": system_prompt}]
+    for msg in (request.chat_history or []):
+        messages.append(msg)
+    messages.append({"role": "user", "content": request.user_message})
+
+    async def sse_generator() -> AsyncGenerator[str, None]:
+        try:
+            stream = await client.chat.completions.create(
+                model=LLM_MODEL,
+                messages=messages,
+                stream=True
+            )
+            async for chunk in stream:
+                delta = chunk.choices[0].delta.content
+                if delta:
+                    yield f"data: {json.dumps({'token': delta})}\n\n"
+            yield "data: [DONE]\n\n"
+        except Exception as e:
+            logger.error(f"Streaming error: {str(e)}")
+            yield f"data: {json.dumps({'error': str(e)})}\n\n"
+
+    return StreamingResponse(
+        sse_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+        }
+    )
+
+
+@app.post("/quiz")
+async def generate_quiz(request: QuizRequest):
+    """Generate 5 MCQ quiz questions from the session's saved notes."""
+    logger.info(f"Quiz request for {request.video_id} with {len(request.notes)} notes")
+
+    if not request.notes:
+        raise HTTPException(status_code=400, detail="No notes provided to generate a quiz from.")
+
+    # Build a compact summary of all notes (capped at 8)
+    notes_summary = "\n".join([
+        f"- {n.get('topic', '')}: {n.get('keyIdea', '')}"
+        for n in request.notes[:8]
+    ])
+
+    # Build a combined query from all note topics for better RAG coverage
+    combined_query = " ".join(
+        n.get('topic', '') for n in request.notes[:8] if n.get('topic')
+    )
+    try:
+        rag_ctx = _get_rag_context(request.video_id, combined_query, top_k=3, max_chars=600)
+    except Exception:
+        rag_ctx = ""
+
+    prompt = f"""Generate 5 MCQ quiz questions from these study notes:
+{notes_summary}
+{chr(10) + rag_ctx if rag_ctx else ""}
+
+Rules: 4 options each, 1 correct, test comprehension, plausible distractors.
+
+Respond ONLY with this JSON (no markdown):
+{{
+  "questions": [
+    {{
+      "question": "?",
+      "options": ["A", "B", "C", "D"],
+      "correct": 0,
+      "explanation": "brief reason"
+    }}
+  ]
+}}
+"""
+
+    try:
+        res = await client.chat.completions.create(
+            model=LLM_MODEL,
+            response_format={"type": "json_object"},
+            messages=[
+                {"role": "system", "content": "Expert quiz generator. Output only valid JSON."},
+                {"role": "user", "content": prompt}
+            ]
+        )
+        logger.info(f"Quiz generated for {request.video_id}")
+        return json.loads(res.choices[0].message.content)
+    except Exception as e:
+        logger.error(f"Quiz generation error: {str(e)}")
+        raise HTTPException(status_code=500, detail=f"Quiz generation failed: {str(e)}")
+
+
+if __name__ == "__main__":
+    import uvicorn
+    logger.info("Starting uvicorn server...")
+    uvicorn.run("main:app", host="0.0.0.0", port=8000, reload=False)
