@@ -248,3 +248,310 @@ document.addEventListener("DOMContentLoaded", () => {
     function deleteNote(filteredIdx) {
         const entry = filteredNotes[filteredIdx];
         const allIdx = allNotes.findIndex(n => n === entry);
+        if (allIdx !== -1) allNotes.splice(allIdx, 1);
+
+        chrome.storage.local.get(null, (data) => {
+            const col = data[entry.videoId];
+            if (col && col.sections) {
+                col.sections = col.sections.filter(n =>
+                    n.topic !== entry.note.topic || n.timestamp !== entry.note.timestamp
+                );
+                chrome.storage.local.set({ [entry.videoId]: col });
+            }
+        });
+
+        noteCountEl.textContent = `${allNotes.length} note${allNotes.length !== 1 ? 's' : ''}`;
+        applyFilter(searchInput.value.trim().toLowerCase());
+        refreshDueBadge();
+    }
+
+    // ── Flashcard Mode ────────────────────────────────────────────────────────
+
+    function switchMode(mode) {
+        currentMode = mode;
+        document.getElementById('btn-notes-view').className  = `mode-btn${mode === 'notes' ? ' active' : ''}`;
+        document.getElementById('btn-flash-view').className  = `mode-btn${mode === 'flashcard' ? ' active' : ''}`;
+        document.getElementById('btn-review-view').className = `mode-btn${mode === 'review' ? ' review-active' : ''}`;
+
+        notesContainer.classList.toggle('hidden', mode !== 'notes');
+        flashcardView.classList.toggle('active', mode === 'flashcard');
+        reviewView.classList.toggle('active', mode === 'review');
+
+        if (mode === 'flashcard') { fcIndex = 0; fcFlipped = false; renderFlashcard(); }
+        if (mode === 'review')    { startReview(); }
+    }
+
+    function renderFlashcard() {
+        const inner   = document.getElementById('flashcard-inner');
+        const front   = document.getElementById('fc-front');
+        const back    = document.getElementById('fc-back');
+        const counter = document.getElementById('fc-counter');
+        const prevBtn = document.getElementById('fc-prev');
+        const nextBtn = document.getElementById('fc-next');
+
+        inner.classList.remove('flipped');
+        fcFlipped = false;
+
+        if (filteredNotes.length === 0) {
+            front.innerHTML = '<div class="fc-label">No Cards</div><div class="fc-topic">No notes to show</div>';
+            back.innerHTML = '';
+            counter.textContent = '0 / 0';
+            prevBtn.disabled = nextBtn.disabled = true;
+            return;
+        }
+
+        const { note } = filteredNotes[fcIndex];
+        counter.textContent = `${fcIndex + 1} / ${filteredNotes.length}`;
+        prevBtn.disabled = fcIndex === 0;
+        nextBtn.disabled = fcIndex === filteredNotes.length - 1;
+
+        front.innerHTML = `
+            <div class="fc-ts">${note.timestamp}${note.difficulty ? ' · ' + note.difficulty : ''}</div>
+            <div class="fc-label">Topic</div>
+            <div class="fc-topic">${note.topic}</div>
+            <div class="fc-keyidea">${note.keyIdea}</div>
+        `;
+        back.innerHTML = `
+            <div style="width:100%">
+                <div class="fc-label" style="color:#1565C0;margin-bottom:8px">Explanation</div>
+                <div class="fc-explanation">${note.explanation}</div>
+                <div class="fc-example">💡 ${note.example}</div>
+            </div>
+        `;
+    }
+
+    function flipCard() {
+        const inner = document.getElementById('flashcard-inner');
+        fcFlipped = !fcFlipped;
+        inner.classList.toggle('flipped', fcFlipped);
+    }
+
+    function navigateFC(dir) {
+        const newIdx = fcIndex + dir;
+        if (newIdx < 0 || newIdx >= filteredNotes.length) return;
+        fcIndex = newIdx;
+        renderFlashcard();
+    }
+
+    // ── Spaced Repetition Review Mode ─────────────────────────────────────────
+
+    let reviewQueue = [];
+    let reviewIdx   = 0;
+    let reviewFlipped = false;
+
+    function startReview() {
+        reviewQueue = getDueNotes();
+        reviewIdx   = 0;
+        reviewFlipped = false;
+
+        if (reviewQueue.length === 0) {
+            reviewBody.innerHTML = `
+                <div class="review-complete">
+                    <div class="review-complete-emoji">🎉</div>
+                    <h2>All caught up!</h2>
+                    <p>No cards are due right now. Come back later to keep your streak going.</p>
+                    <button class="review-done-btn" id="review-done-btn">Back to Notes</button>
+                </div>
+            `;
+            document.getElementById('review-done-btn').addEventListener('click', () => switchMode('notes'));
+            return;
+        }
+
+        document.getElementById('review-subtitle').textContent =
+            `${reviewQueue.length} card${reviewQueue.length !== 1 ? 's' : ''} due today`;
+
+        showReviewCard();
+    }
+
+    function showReviewCard() {
+        if (reviewIdx >= reviewQueue.length) {
+            showReviewComplete();
+            return;
+        }
+
+        reviewFlipped = false;
+        const entry = reviewQueue[reviewIdx];
+        const { note } = entry;
+
+        reviewBody.innerHTML = `
+            <div class="review-counter">${reviewIdx + 1} / ${reviewQueue.length}</div>
+            <div class="review-card-wrapper" id="review-card-wrapper">
+                <div class="flashcard-inner" id="review-inner">
+                    <div class="flashcard-face flashcard-front" id="review-front">
+                        <div class="fc-ts">${note.timestamp}</div>
+                        <div class="fc-label">Topic</div>
+                        <div class="fc-topic">${note.topic}</div>
+                        <div class="fc-keyidea">${note.keyIdea}</div>
+                    </div>
+                    <div class="flashcard-face flashcard-back" id="review-back">
+                        <div style="width:100%">
+                            <div class="fc-label" style="color:#1565C0;margin-bottom:8px">Explanation</div>
+                            <div class="fc-explanation">${note.explanation}</div>
+                            <div class="fc-example">💡 ${note.example}</div>
+                        </div>
+                    </div>
+                </div>
+            </div>
+            <div class="review-flip-hint">Click the card to flip it and reveal the explanation</div>
+            <div class="review-rating-row" id="review-rating-row" style="display:none">
+                <button class="rating-btn rating-hard" id="rate-hard">😓 Hard</button>
+                <button class="rating-btn rating-good" id="rate-good">👍 Good</button>
+                <button class="rating-btn rating-easy" id="rate-easy">🚀 Easy</button>
+            </div>
+        `;
+
+        // Flip on card click
+        document.getElementById('review-card-wrapper').addEventListener('click', () => {
+            if (!reviewFlipped) {
+                reviewFlipped = true;
+                document.getElementById('review-inner').classList.add('flipped');
+                document.getElementById('review-rating-row').style.display = 'flex';
+            }
+        });
+
+        // Rating buttons
+        const rateAndAdvance = (q) => {
+            sm2Update(entry.note, q);
+            persistNote(entry);
+            refreshDueBadge();
+            reviewIdx++;
+            showReviewCard();
+        };
+
+        document.getElementById('rate-hard').addEventListener('click', () => rateAndAdvance(1));
+        document.getElementById('rate-good').addEventListener('click', () => rateAndAdvance(3));
+        document.getElementById('rate-easy').addEventListener('click', () => rateAndAdvance(5));
+    }
+
+    function showReviewComplete() {
+        const easyCount = reviewQueue.filter(e => e.note.sm2 && e.note.sm2.interval > 1).length;
+        reviewBody.innerHTML = `
+            <div class="review-complete">
+                <div class="review-complete-emoji">🏆</div>
+                <h2>Session Complete!</h2>
+                <p>You reviewed <strong>${reviewQueue.length} card${reviewQueue.length !== 1 ? 's' : ''}</strong> today.<br>
+                ${easyCount > 0 ? `${easyCount} card${easyCount !== 1 ? 's' : ''} moved to longer intervals.` : 'Keep reviewing to build strong memory!'}</p>
+                <button class="review-done-btn" id="review-done-btn">✓ Done</button>
+            </div>
+        `;
+        document.getElementById('review-done-btn').addEventListener('click', () => switchMode('notes'));
+        // Reload notes so SM-2 badges update
+        loadLocalNotes();
+    }
+
+    // ── Exports ───────────────────────────────────────────────────────────────
+
+    function exportMarkdown() {
+        if (allNotes.length === 0) return;
+        let md = `# LectureMate Notebook\n\n> Exported on ${new Date().toLocaleDateString()}\n\n---\n\n`;
+        const groups = {};
+        allNotes.forEach(({ note, title, videoId }) => {
+            if (!groups[videoId]) groups[videoId] = { title, notes: [] };
+            groups[videoId].notes.push(note);
+        });
+        Object.values(groups).forEach(({ title, notes }) => {
+            md += `# ${title}\n\n`;
+            notes.sort((a, b) => parseTs(a.timestamp) - parseTs(b.timestamp)).forEach(n => {
+                md += `## ${n.topic}\n`;
+                md += `**Timestamp:** \`${n.timestamp}\``;
+                if (n.difficulty) md += ` · **Difficulty:** ${n.difficulty}`;
+                if (n.tags?.length) md += ` · **Tags:** ${n.tags.join(' ')}`;
+                md += `\n\n> ${n.keyIdea}\n\n${n.explanation}\n\n**Example:** ${n.example}\n\n---\n\n`;
+            });
+        });
+        downloadFile('LectureMate-Notebook.md', md, 'text/markdown');
+    }
+
+    function exportJSON() {
+        chrome.storage.local.get(null, (data) => {
+            const out = {};
+            Object.keys(data).filter(k => k !== 'aiTutorEnabled').forEach(k => { out[k] = data[k]; });
+            downloadFile('LectureMate-backup.json', JSON.stringify(out, null, 2), 'application/json');
+        });
+    }
+
+    function exportAnki() {
+        if (allNotes.length === 0) return;
+        const rows = [['Front', 'Back']];
+        allNotes.forEach(({ note }) => {
+            const front = `${note.topic}\n${note.keyIdea}`;
+            const back  = `${note.explanation}\n\nExample: ${note.example}\n\nTimestamp: ${note.timestamp}`;
+            rows.push([`"${front.replace(/"/g, '""')}"`, `"${back.replace(/"/g, '""')}"`]);
+        });
+        downloadFile('LectureMate-Anki.csv', rows.map(r => r.join(',')).join('\n'), 'text/csv');
+    }
+
+    // ── Import JSON ───────────────────────────────────────────────────────────
+
+    function importJSON(e) {
+        const file = e.target.files[0];
+        if (!file) return;
+        const reader = new FileReader();
+        reader.onload = (evt) => {
+            try {
+                const imported = JSON.parse(evt.target.result);
+                if (typeof imported !== 'object' || Array.isArray(imported))
+                    throw new Error('Invalid format');
+
+                chrome.storage.local.get(null, (existing) => {
+                    const merged = { ...existing };
+                    let importedNotes = 0;
+                    let importedVideos = 0;
+
+                    Object.keys(imported).forEach(k => {
+                        if (k === 'aiTutorEnabled') return;
+                        const col = imported[k];
+                        if (!col || !col.sections) return;
+
+                        if (merged[k] && merged[k].sections) {
+                            // Merge sections — avoid duplicates by UUID or topic+timestamp
+                            const existingKeys = new Set(
+                                merged[k].sections.map(n => n.uuid || `${n.topic}|${n.timestamp}`)
+                            );
+                            const newSections = col.sections.filter(n => {
+                                const key = n.uuid || `${n.topic}|${n.timestamp}`;
+                                return !existingKeys.has(key);
+                            });
+                            merged[k].sections = [...merged[k].sections, ...newSections];
+                            importedNotes += newSections.length;
+                        } else {
+                            merged[k] = col;
+                            importedNotes += col.sections.length;
+                            importedVideos++;
+                        }
+                    });
+
+                    chrome.storage.local.set(merged, () => {
+                        alert(`✅ Import complete: ${importedNotes} notes across ${importedVideos} new video(s) added.`);
+                        loadLocalNotes();
+                    });
+                });
+            } catch (err) {
+                alert(`❌ Import failed: ${err.message}`);
+            }
+        };
+        reader.readAsText(file);
+        // Reset input so same file can be re-imported
+        e.target.value = '';
+    }
+
+    function downloadFile(filename, content, mimeType) {
+        const blob = new Blob([content], { type: mimeType });
+        const url  = URL.createObjectURL(blob);
+        const a    = document.createElement('a');
+        a.href = url; a.download = filename; a.click();
+        URL.revokeObjectURL(url);
+    }
+
+    // ── Helpers ───────────────────────────────────────────────────────────────
+
+    function parseTs(t) {
+        if (typeof t === 'number') return t;
+        if (!t || typeof t !== 'string') return 0;
+        const p = t.split(':');
+        if (p.length === 3) return parseInt(p[0]) * 3600 + parseInt(p[1]) * 60 + parseInt(p[2]);
+        if (p.length === 2) return parseInt(p[0]) * 60 + parseInt(p[1]);
+        const s = parseInt(t);
+        return isNaN(s) ? 0 : s;
+    }
+});
